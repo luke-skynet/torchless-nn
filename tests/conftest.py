@@ -13,7 +13,7 @@ import pytest
 
 @pytest.fixture
 def checkpoint_factory(tmp_path):
-    from backend import AMP_TYPE
+    from backend import HALF_TYPE
     from checkpoint import model_config, tensor_specs
 
     def create(dtype='BF16', alias_delta=0):
@@ -27,7 +27,7 @@ def checkpoint_factory(tmp_path):
         specs = tensor_specs(model_config(config))
         values = {}
         rng = np.random.default_rng(9)
-        storage_dtype = {'BF16': AMP_TYPE, 'F16': np.float16, 'F32': np.float32}[dtype]
+        storage_dtype = {'BF16': HALF_TYPE, 'F16': np.float16, 'F32': np.float32}[dtype]
         for name,spec in specs.items():
             values[name] = (np.ones(spec.shape) if spec.target[-1] in ('gamma','layer_scalar')
                             else rng.normal(size=spec.shape)*.2).astype(storage_dtype)

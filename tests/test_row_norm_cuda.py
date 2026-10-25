@@ -19,10 +19,10 @@ def storage_dtype(name):
     if int(xp.cuda.Device().compute_capability) < 80:
         pytest.skip('BF16 requires SM80+')
     try:
-        xp.empty(0, dtype=backend.AMP_TYPE)
+        xp.empty(0, dtype=backend.HALF_TYPE)
     except (TypeError, ValueError):
         pytest.skip('BF16 requires the patched CuPy build')
-    return backend.AMP_TYPE
+    return backend.HALF_TYPE
 
 
 def host(x):

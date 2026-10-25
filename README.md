@@ -56,9 +56,23 @@ storage without CUDA; actual loading reports destination array sizes.
 
 Parameters are represented by `Parameter` objects: `.data` is compute storage;
 `.master`, `.grad`, `.moment`, and `.variance` are optional training state.
-`Layer.register(array, dtype=None)` returns `(compute_array, gradient_array)`.
+`Layer.register(array)` preserves the supplied array and its dtype, returning
+`(compute_array, gradient_array)`. BF16 training masters start from the rounded
+compute values; FP32/FP64 masters share the compute array.
 Custom layers should retain both returned arrays and combine child `.parameters`
 lists when composing layers. Tied embeddings share one parameter object.
+
+`init_tensor(shape, *, mode="normal", scale=1.0, dtype=None, empty=None)`
+creates storage in the model dtype unless `dtype` is explicit. `scale` multiplies
+normal samples or ones; zero scale directly creates zeros. Normal samples are
+generated and scaled in FP32 before conversion. Normalization parameters and
+statistics explicitly use `FLOAT_TYPE`. `GPTEmbeddingTable.scale` is also
+multiplicative; Gemma uses `embed_dim**-0.5`.
+
+Omitting `empty` follows the `empty_weights()` context, including for biases and
+normalization parameters. Explicit `empty=True` or `empty=False` overrides the
+context. Runtime buffers such as caches, running statistics, and RoPE padding
+pass `empty=False` to remain initialized.
 
 Validation:
 

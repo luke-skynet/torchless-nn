@@ -25,7 +25,7 @@ def main():
         parser.error('batch-size and repeat must be positive')
 
     import numpy as np
-    from backend import xp, AMP_TYPE
+    from backend import xp, HALF_TYPE
     import kernel_ops as ops
     if xp is np:
         parser.error('This benchmark requires XP_RUNTIME=CUDA')
@@ -75,7 +75,7 @@ def main():
     print('GPU milliseconds; old=generic shared reductions, new=split NCHW reductions')
     print(f"{'dtype':<9} {'N,C,H,W':<22} {'stage':<10} {'old ms':>10} {'new ms':>10} {'speedup':>9}")
     for dtype_name in dtypes:
-        dtype = np.dtype('float32') if dtype_name == 'float32' else AMP_TYPE
+        dtype = np.dtype('float32') if dtype_name == 'float32' else HALF_TYPE
         # Fail clearly if the requested BF16 build/device is unavailable.
         if dtype_name == 'bfloat16' and int(xp.cuda.Device().compute_capability) < 80:
             parser.error('BF16 requires SM80+')

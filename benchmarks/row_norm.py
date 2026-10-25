@@ -12,7 +12,7 @@ import numpy as np
 os.environ.setdefault('XP_RUNTIME', 'CUDA')
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from backend import xp, FLOAT_TYPE, AMP_TYPE
+from backend import xp, FLOAT_TYPE, HALF_TYPE
 import kernel_ops as ops
 from kernel_ops import _reduce, _elementwise, _centered_affine, _float_scalar, _ONE
 
@@ -101,7 +101,7 @@ def main():
     print('GPU milliseconds after warm-up; old=generic kernels, new=fused row kernels')
     print(f"{'dtype':<9} {'norm':<12} {'shape':<25} {'stage':<9} {'old ms':>10} {'new ms':>10} {'speedup':>9}")
     for dtype_name in dtypes:
-        dtype = AMP_TYPE if dtype_name == 'bfloat16' else np.dtype('float32')
+        dtype = HALF_TYPE if dtype_name == 'bfloat16' else np.dtype('float32')
         if dtype_name == 'bfloat16' and int(xp.cuda.Device().compute_capability) < 80:
             parser.error('BF16 requires SM80+ and the patched CuPy build')
         xp.empty(0, dtype=dtype)

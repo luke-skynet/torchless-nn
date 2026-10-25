@@ -1,6 +1,6 @@
 import backend
 import kernel_ops as ops
-from backend import xp, FLOAT_TYPE, init_random_tensor, init_zeros_tensor, init_weight_tensor
+from backend import xp, FLOAT_TYPE, init_tensor
 
 from utils import Layer
 
@@ -12,17 +12,17 @@ class VitProjector(Layer):
         super(VitProjector, self).__init__()
 
         self.batch_size = 0
-        self.channels, self.height, self.width = input_size
-        self.patch_size = patch_size
+        self.channels, self.in_height, self.in_width = input_size
+        self.patch_size_h, self.patch_size_w = patch_size
         self.embedding_dim = embedding_dim
         self.num_registers = num_registers
         self.cls_token = cls_token
 
-        self.patches_height = self.height // self.patch_size[0]
-        self.patches_width  = self.width  // self.patch_size[1]
+        self.num_patches_h = self.in_height // self.patch_size_h
+        self.num_patches_w = self.in_width  // self.patch_size_w
 
-        self.sequence_length = self.patches_height * self.patches_width
-        self.token_dim = self.patch_size[0] * self.patch_size[1] * self.channels
+        self.sequence_length = self.num_patches_h * self.num_patches_w
+        self.token_dim = self.patch_size_h * self.patch_size_w * self.channels
 
         self.cls_size = int(self.cls_token)
         self.cls_reg_size = self.cls_size + self.num_registers
@@ -31,14 +31,14 @@ class VitProjector(Layer):
         self.tokens = None
         self.embeddings = None
 
-        self.projection_weights    = init_weight_tensor((self.token_dim, self.embedding_dim), self.token_dim**0.5)
-        self.projection_bias       = init_zeros_tensor(self.embedding_dim)
+        self.projection_weights = init_tensor((self.token_dim, self.embedding_dim), scale=self.token_dim**-0.5)
+        self.projection_bias    = init_tensor(self.embedding_dim, mode="zeros")
 
         if self.cls_reg_size:
-            self.cls_reg_tokens = init_weight_tensor((self.cls_reg_size, self.embedding_dim), self.embedding_dim**0.5)
+            self.cls_reg_tokens = init_tensor((self.cls_reg_size, self.embedding_dim), scale=self.embedding_dim**-0.5)
 
         # Register rows stay frozen at zero, allowing one positional add for all tokens.
-        self.positional_encodings  = init_zeros_tensor((self.total_length, self.embedding_dim))
+        self.positional_encodings  = init_tensor((self.total_length, self.embedding_dim), mode="zeros")
 
         self.projection_weights, self.projection_grads = self.register(self.projection_weights)
         self.projection_bias, self.projection_bias_grads = self.register(self.projection_bias)
@@ -55,8 +55,8 @@ class VitProjector(Layer):
 
         reshape = self.input.reshape((self.batch_size,
                                       self.channels,
-                                      self.patches_height, self.patch_size[0],
-                                      self.patches_width, self.patch_size[1]))
+                                      self.num_patches_h, self.patch_size_h,
+                                      self.num_patches_w, self.patch_size_w))
 
         permute = reshape.transpose(0,2,4,3,5,1)
 
@@ -103,11 +103,11 @@ class VitProjector(Layer):
         gradient = xp.tensordot(gradient, self.projection_weights.T, axes = 1)
 
         gradient = gradient.reshape((self.batch_size,
-                                     self.patches_height, self.patches_width,
-                                     self.patch_size[0], self.patch_size[1], self.channels))
+                                     self.num_patches_h, self.num_patches_w,
+                                     self.patch_size_h, self.patch_size_w, self.channels))
 
         gradient = gradient.transpose(0,5,1,3,2,4)
-        gradient = gradient.reshape((self.batch_size, self.channels, self.height, self.width))
+        gradient = gradient.reshape((self.batch_size, self.channels, self.in_height, self.in_width))
 
         return gradient
 
@@ -118,8 +118,8 @@ class VitMLPHead(Layer):
     def __init__(self, in_channels, out_channels):
         super(VitMLPHead, self).__init__()
 
-        self.weights = init_random_tensor((in_channels, out_channels)) / FLOAT_TYPE(in_channels**0.5)
-        self.bias    = init_zeros_tensor(out_channels)
+        self.weights = init_tensor((in_channels, out_channels), scale=in_channels**-0.5)
+        self.bias    = init_tensor(out_channels, mode="zeros")
 
         self.class_tokens = None
 
@@ -142,7 +142,7 @@ class VitMLPHead(Layer):
         gradient = gradient @ self.weights.transpose()
         gradient = gradient[:,xp.newaxis,:]
 
-        return xp.concatenate((gradient, init_zeros_tensor(self.input.shape)[:,:-1,:]), axis = 1)
+        return xp.concatenate((gradient, init_tensor(self.input.shape, mode="zeros", empty=False)[:,:-1,:]), axis = 1)
 
 class GPTEmbeddingTable(Layer):
 
@@ -151,13 +151,14 @@ class GPTEmbeddingTable(Layer):
     The front exposes the state to Network; the back only accumulates into it.
     Existing arrays are wrapped without copying. Construction honors inference_mode
     and empty_weights through the same helpers as other layers.
+    scale multiplies normal samples when creating a new table.
     """
 
     def __init__(self, vocab_size, embed_size, table = None, scale = 1.0):
         super(GPTEmbeddingTable, self).__init__()
         if table is not None and table.shape != (vocab_size, embed_size):
             raise ValueError("embedding table shape must match vocab_size and embed_size")
-        self.table = (init_weight_tensor((vocab_size, embed_size), scale)
+        self.table = (init_tensor((vocab_size, embed_size), scale=scale)
                       if table is None else table)
         if table is not None and table.dtype != backend.MODEL_DTYPE:
             raise ValueError('Supplied embedding table must use the model dtype')
@@ -210,7 +211,7 @@ class GPTEmbedFront(Layer):
                 self.positional_encoding[:, 1::2] = xp.cos(self.positional_encoding[:, 1::2])
                 self.positional_encoding = self.positional_encoding.astype(FLOAT_TYPE, copy = False)
         elif positional == "learned":
-            self.positional_encoding = init_zeros_tensor((context_length, self.table.shape[1]))
+            self.positional_encoding = init_tensor((context_length, self.table.shape[1]), mode="zeros")
             self.positional_encoding, self.positional_encoding_grads = self.register(self.positional_encoding)
 
     def forward(self, input):

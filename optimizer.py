@@ -1,7 +1,7 @@
 """Adam updates: one CUDA launch across tensors, or a NumPy reference path."""
 import numpy as np
 
-from backend import xp, AMP_TYPE
+from backend import xp, HALF_TYPE
 
 
 _CHUNK_SIZE = 4096
@@ -121,7 +121,7 @@ class Adam:
                     storage.append(_storage_bounds(array))
             if compute.shape != param.shape:
                 raise ValueError('Compute and master shapes must match')
-            if compute.dtype == AMP_TYPE:
+            if compute.dtype == HALF_TYPE:
                 if param.dtype != np.dtype('float32'):
                     raise ValueError('BF16 compute weights require FP32 masters')
                 if xp is np:
@@ -147,7 +147,7 @@ class Adam:
             chunks = []
             for index, (p, g, m, v, decay, compute) in enumerate(unique):
                 tensors.append([p.data.ptr, g.data.ptr, m.data.ptr, v.data.ptr,
-                                p.size, int(decay), p.itemsize, compute.data.ptr, int(compute.dtype == AMP_TYPE)])
+                                p.size, int(decay), p.itemsize, compute.data.ptr, int(compute.dtype == HALF_TYPE)])
                 chunks.extend((index, start) for start in range(0, p.size, _CHUNK_SIZE))
             with xp.cuda.Device(device):
                 self._tensors = xp.asarray(np.asarray(tensors, dtype=np.uint64).reshape(-1, 9))

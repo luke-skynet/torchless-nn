@@ -1,6 +1,6 @@
 import backend
 import kernel_ops as ops
-from backend import xp, FLOAT_TYPE, init_random_tensor, init_zeros_tensor, init_weight_tensor
+from backend import xp, FLOAT_TYPE, init_tensor
 
 from utils import Layer
 
@@ -18,9 +18,9 @@ class Convolution(Layer):
         self.pad_h, self.pad_w = padding
         self.padded_input = None
 
-        self.weights = init_random_tensor((num_kernels, input_dim[0], kernel_size[0], kernel_size[1]))
-        self.weights = self.weights / FLOAT_TYPE((input_dim[0] * kernel_size[0] * kernel_size[1])**0.5)
-        self.bias    = init_zeros_tensor(num_kernels).reshape(1, num_kernels, 1, 1)
+        self.weights = init_tensor((num_kernels, input_dim[0], kernel_size[0], kernel_size[1]),
+                                   scale=(input_dim[0] * kernel_size[0] * kernel_size[1])**-0.5)
+        self.bias    = init_tensor(num_kernels, mode="zeros").reshape(1, num_kernels, 1, 1)
         
         self.weights, self.weight_grads = self.register(self.weights)
         self.bias, self.bias_grads = self.register(self.bias)
@@ -72,11 +72,11 @@ class BatchNorm(Layer):
         
         self.momentum = FLOAT_TYPE(0.1)
         
-        self.running_mean = init_zeros_tensor((1, num_channels, 1, 1), dtype=FLOAT_TYPE)
-        self.running_var  = init_zeros_tensor((1, num_channels, 1, 1), dtype=FLOAT_TYPE)
+        self.running_mean = init_tensor((1, num_channels, 1, 1), mode="zeros", dtype=FLOAT_TYPE, empty=False)
+        self.running_var  = init_tensor((1, num_channels, 1, 1), mode="zeros", dtype=FLOAT_TYPE, empty=False)
 
-        self.gamma = init_zeros_tensor((1, num_channels, 1, 1), dtype=FLOAT_TYPE) + self._one
-        self.beta  = init_zeros_tensor((1, num_channels, 1, 1), dtype=FLOAT_TYPE)
+        self.gamma = init_tensor((1, num_channels, 1, 1), mode="ones", dtype=FLOAT_TYPE)
+        self.beta  = init_tensor((1, num_channels, 1, 1), mode="zeros", dtype=FLOAT_TYPE)
 
         self.mean = None
         self.var = None
@@ -85,8 +85,8 @@ class BatchNorm(Layer):
         self.centered = None
         self.normed = None
 
-        self.gamma, self.gamma_grads = self.register(self.gamma, dtype=FLOAT_TYPE)
-        self.beta, self.beta_grads = self.register(self.beta, dtype=FLOAT_TYPE)
+        self.gamma, self.gamma_grads = self.register(self.gamma)
+        self.beta, self.beta_grads = self.register(self.beta)
 
     @property
     def momentum(self):
@@ -186,7 +186,7 @@ class AveragePool(Layer):
 
         self.pool_h, self.pool_w = (pool_height, pool_width)
         self._float_divisor = FLOAT_TYPE(pool_height * pool_width)
-        self._amp_divisor = backend.AMP_TYPE.type(pool_height * pool_width)
+        self._amp_divisor = backend.HALF_TYPE(pool_height * pool_width)
         self.batch_size, self.channels, self.in_h, self.in_w = 0,0,0,0
         self.view_shape = None
 
@@ -234,8 +234,8 @@ class Dense(Layer):
     def __init__(self, input_size, output_size):
         super(Dense, self).__init__()
 
-        self.weights = init_weight_tensor((input_size, output_size), input_size**0.5)
-        self.bias    = init_zeros_tensor(output_size)
+        self.weights = init_tensor((input_size, output_size), scale=input_size**-0.5)
+        self.bias    = init_tensor(output_size, mode="zeros")
 
         self.weights, self.weight_grads = self.register(self.weights)
         self.bias, self.bias_grads = self.register(self.bias)
@@ -316,13 +316,13 @@ class RMSNorm(Layer):
         self.channels = num_channels
         self.eps = FLOAT_TYPE(eps)
 
-        self.gamma = init_zeros_tensor(num_channels, dtype=FLOAT_TYPE) + self._one if with_scale else self._one
+        self.gamma = init_tensor(num_channels, mode="ones", dtype=FLOAT_TYPE) if with_scale else self._one
 
         self.rms = None
         self.inv_rms = None
         self.normed = None
 
-        self.gamma, self.gamma_grads = self.register(self.gamma, dtype=FLOAT_TYPE) if with_scale else (self.gamma, None)
+        self.gamma, self.gamma_grads = self.register(self.gamma) if with_scale else (self.gamma, None)
 
     def forward(self, input):
         self.input = input
@@ -385,7 +385,7 @@ class RotaryEmbedding:
         if proportional:
             # Frequencies use the full head width; active pairs straddle its halves.
             inv_freq = FLOAT_TYPE(1) / (FLOAT_TYPE(theta) ** (xp.arange(half, dtype = FLOAT_TYPE) * FLOAT_TYPE(2) / FLOAT_TYPE(head_dim)))
-            inv_freq = xp.concatenate((inv_freq, init_zeros_tensor(head_dim // 2 - half, dtype=FLOAT_TYPE)))
+            inv_freq = xp.concatenate((inv_freq, init_tensor(head_dim // 2 - half, mode="zeros", dtype=FLOAT_TYPE, empty=False)))
             self.rotary_dim = head_dim
 
         angles = xp.arange(context_length, dtype = FLOAT_TYPE)[:, None] * inv_freq[None, :]
@@ -511,27 +511,27 @@ class MultiHeadAttention(Layer):
         self.v_norm = RMSNorm(self.heads_dim, eps=eps, with_scale = False) if v_norm else None
 
         if self.fused:
-            self.qkv_weights = init_weight_tensor((embedding_dim, 3*embedding_dim), embedding_dim**0.5)
+            self.qkv_weights = init_tensor((embedding_dim, 3*embedding_dim), scale=embedding_dim**-0.5)
             self.qkv_weights, self.qkv_weight_grads = self.register(self.qkv_weights)
         else:
-            self.q_weights = init_weight_tensor((embedding_dim, self.query_dim), embedding_dim**0.5)
-            self.k_weights = init_weight_tensor((embedding_dim, self.kv_dim), embedding_dim**0.5)
+            self.q_weights = init_tensor((embedding_dim, self.query_dim), scale=embedding_dim**-0.5)
+            self.k_weights = init_tensor((embedding_dim, self.kv_dim), scale=embedding_dim**-0.5)
 
             self.q_weights, self.q_weight_grads = self.register(self.q_weights)
             self.k_weights, self.k_weight_grads = self.register(self.k_weights)
 
             if not self.kv_shared:
-                self.v_weights = init_weight_tensor((embedding_dim, self.kv_dim), embedding_dim**0.5)
+                self.v_weights = init_tensor((embedding_dim, self.kv_dim), scale=embedding_dim**-0.5)
                 self.v_weights, self.v_weight_grads = self.register(self.v_weights)
 
-        self.out_weights = init_weight_tensor((self.query_dim, embedding_dim), self.query_dim**0.5)
+        self.out_weights = init_tensor((self.query_dim, embedding_dim), scale=self.query_dim**-0.5)
         self.out_weights, self.out_weight_grads = self.register(self.out_weights)
 
         projections = ([('qkv', 3 * embedding_dim)] if self.fused else
                        [('q', self.query_dim), ('k', self.kv_dim)] +
                        ([] if kv_shared else [('v', self.kv_dim)]))
         for name, width in projections + [('out', embedding_dim)]:
-            tensor, grad = self.register(init_zeros_tensor(width)) if bias else (None, None)
+            tensor, grad = self.register(init_tensor(width, mode="zeros")) if bias else (None, None)
             setattr(self, name + '_bias', tensor)
             setattr(self, name + '_bias_grads', grad)
 
@@ -758,9 +758,9 @@ class MultiHeadAttention(Layer):
 
         gradient = self._split_heads(gradient, self.num_kv_heads, self.groups)
 
-        query_grads = init_zeros_tensor(self.query.shape, dtype=FLOAT_TYPE)
-        key_grads   = init_zeros_tensor(self.key.shape, dtype=FLOAT_TYPE)
-        value_grads = init_zeros_tensor(self.value.shape, dtype=FLOAT_TYPE)
+        query_grads = init_tensor(self.query.shape, mode="zeros", dtype=FLOAT_TYPE, empty=False)
+        key_grads   = init_tensor(self.key.shape, mode="zeros", dtype=FLOAT_TYPE, empty=False)
+        value_grads = init_tensor(self.value.shape, mode="zeros", dtype=FLOAT_TYPE, empty=False)
 
         for attends, mask, (q0, q1, k0, k1) in zip(self.softmax, self.attn_masks, self.chunks):
 
@@ -874,13 +874,13 @@ class TransformerFeedForward(Layer):
         self.gate_output = None
         self.hidden_output = None
 
-        self.act_weights  = init_weight_tensor((num_channels, hidden_channels), num_channels**0.5)
-        self.gate_weights = init_weight_tensor((num_channels, hidden_channels), num_channels**0.5) if glu else None
-        self.out_weights  = init_weight_tensor((hidden_channels, num_channels), hidden_channels**0.5)
+        self.act_weights  = init_tensor((num_channels, hidden_channels), scale=num_channels**-0.5)
+        self.gate_weights = init_tensor((num_channels, hidden_channels), scale=num_channels**-0.5) if glu else None
+        self.out_weights  = init_tensor((hidden_channels, num_channels), scale=hidden_channels**-0.5)
 
-        self.act_bias  = init_zeros_tensor(hidden_channels) if bias else None
-        self.gate_bias = init_zeros_tensor(hidden_channels) if bias and glu else None
-        self.out_bias  = init_zeros_tensor(num_channels) if bias else None
+        self.act_bias  = init_tensor(hidden_channels, mode="zeros") if bias else None
+        self.gate_bias = init_tensor(hidden_channels, mode="zeros") if bias and glu else None
+        self.out_bias  = init_tensor(num_channels, mode="zeros") if bias else None
 
         self.act_weights, self.act_weight_grads = self.register(self.act_weights)
         self.gate_weights, self.gate_weight_grads = self.register(self.gate_weights) if glu else (self.gate_weights, None)
@@ -969,8 +969,8 @@ class LayerNorm(Layer):
         self.channels = num_channels
         self.eps = FLOAT_TYPE(eps)
 
-        self.gamma = init_zeros_tensor(num_channels, dtype=FLOAT_TYPE) + self._one
-        self.beta  = init_zeros_tensor(num_channels, dtype=FLOAT_TYPE)
+        self.gamma = init_tensor(num_channels, mode="ones", dtype=FLOAT_TYPE)
+        self.beta  = init_tensor(num_channels, mode="zeros", dtype=FLOAT_TYPE)
 
         self.mean = None
         self.var = None
@@ -979,8 +979,8 @@ class LayerNorm(Layer):
         self.centered = None
         self.normed = None
 
-        self.gamma, self.gamma_grads = self.register(self.gamma, dtype=FLOAT_TYPE)
-        self.beta, self.beta_grads = self.register(self.beta, dtype=FLOAT_TYPE)
+        self.gamma, self.gamma_grads = self.register(self.gamma)
+        self.beta, self.beta_grads = self.register(self.beta)
 
     def forward(self, input):
         self.input = input
@@ -1103,7 +1103,7 @@ class TransformerBlock(Layer):
         norm_options = {} if eps is None else {'eps': eps}
 
         # Non-trainable checkpoint buffer, applied after both residual branches.
-        self.layer_scalar = xp.ones(1, dtype=backend.MODEL_DTYPE)
+        self.layer_scalar = init_tensor(1, mode="ones")
         self.pre_attn_norm  = norm(embed_dim, **norm_options)
         self.attn_block     = MultiHeadAttention(embed_dim, context_length, num_heads, decoder = decoder,
                                                  num_kv_heads = num_kv_heads, head_dim = head_dim,

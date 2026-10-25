@@ -7,7 +7,7 @@ implementations live in the layer classes.
 from functools import lru_cache
 import numpy as np
 
-from backend import xp, FLOAT_TYPE, AMP_TYPE
+from backend import xp, FLOAT_TYPE, HALF_TYPE
 
 
 # precision types and kernel builders
@@ -26,7 +26,7 @@ def _array_scalar(value, dtype):
 
 
 def is_bf16(array):
-    return array.dtype == AMP_TYPE
+    return array.dtype == HALF_TYPE
 
 
 def use_kernels(array):
@@ -693,7 +693,7 @@ def softmax(input, dtype, *, scale = _ONE, mask = None, dropout_scale = _ONE,
     input = xp.ascontiguousarray(input)
     output = xp.empty(input.shape, dtype = dtype)
     saved_probabilities = xp.empty(input.shape if save else (0,), dtype = FLOAT_TYPE)
-    kernel_module = _softmax_module(is_bf16(input), np.dtype(dtype) == AMP_TYPE)
+    kernel_module = _softmax_module(is_bf16(input), np.dtype(dtype) == HALF_TYPE)
     forward_kernel = kernel_module.get_function('softmax_forward')
     width = input.shape[-1]
     num_rows = input.size // width
@@ -713,7 +713,7 @@ def softmax_backward(gradient, probabilities, dtype, *, mask = None,
                      dropout_scale = _ONE, scale = _ONE):
     gradient = xp.ascontiguousarray(gradient)
     output = xp.empty(gradient.shape, dtype = dtype)
-    kernel_module = _softmax_module(is_bf16(gradient), np.dtype(dtype) == AMP_TYPE)
+    kernel_module = _softmax_module(is_bf16(gradient), np.dtype(dtype) == HALF_TYPE)
     backward_kernel = kernel_module.get_function('softmax_backward')
     width = gradient.shape[-1]
     if gradient.size:

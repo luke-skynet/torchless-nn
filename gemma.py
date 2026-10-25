@@ -91,7 +91,7 @@ def gemma_gpt(vocab_size, context_length, num_layers, embed_dim, num_heads, head
         # scaled so that the sqrt(embed_dim) multiply in GPTEmbedFront lands the
         # embeddings at unit scale on the residual stream
         embedding_table = GPTEmbeddingTable(vocab_size, embed_dim, table=embedding_table,
-                                            scale=embed_dim**0.5)
+                                            scale=embed_dim**-0.5)
     elif embedding_table.table.shape != (vocab_size, embed_dim):
         raise ValueError("embedding table shape must match vocab_size and embed_dim")
 

@@ -13,8 +13,8 @@ import backend
 
 pytestmark = pytest.mark.skipif(backend.xp is not np, reason='CPU reference suite')
 
-from backend import AMP_TYPE, inference_mode, empty_weights
-from utils import Parameter
+from backend import HALF_TYPE, inference_mode, empty_weights, init_tensor
+from utils import Parameter, Layer, Cache
 from layers import Dense, RMSNorm, LayerNorm, BatchNorm, Dropout, Convolution, MultiHeadAttention
 from activations import GeLUTanh, SoftMax
 from network import Network, CrossEntropy
@@ -31,17 +31,79 @@ def tiny_gemma():
                      chunk_size=2)
 
 
-def test_master_preserves_unrounded_initialization():
-    value = np.array([1.0001, 0.1234567], dtype=np.float32)
-    p = Parameter(value, False, dtype=AMP_TYPE)
-    assert p.master is value
-    assert p.data.dtype == AMP_TYPE
-    assert np.any(p.data.astype(np.float32) != p.master)
+def test_registration_preserves_storage_and_expands_bf16_master():
+    value = np.array([1.0001, 0.1234567], dtype=HALF_TYPE)
+    layer = Layer()
+    data, grad = layer.register(value)
+    p = layer.parameters[0]
+    assert data is p.data is value
+    assert grad is p.grad
+    assert p.master is not value
+    np.testing.assert_array_equal(p.master, value.astype(np.float32))
     assert all(a.dtype == np.float32 for a in (p.grad, p.moment, p.variance))
-    q = Parameter(value, True, dtype=AMP_TYPE)
+    q = Parameter(value, True)
+    assert q.data is value
     assert q.master is q.grad is q.moment is q.variance is None
-    r = Parameter(value, False, dtype=np.float32)
-    assert r.master is r.data is value
+    for dtype in (np.float32, np.float64):
+        full = value.astype(dtype)
+        r = Parameter(full, False)
+        assert r.master is r.data is full
+
+
+def test_initializer_scales_before_storage_conversion(monkeypatch):
+    samples = np.array([1.0001, -.1234567], dtype=np.float32)
+    monkeypatch.setattr(backend, 'MODEL_DTYPE', HALF_TYPE)
+    monkeypatch.setattr(np.random, 'default_rng', lambda: SimpleNamespace(
+        standard_normal=lambda shape, dtype: samples.copy()))
+    actual = init_tensor(2, scale=.3)
+    assert actual.dtype == HALF_TYPE
+    np.testing.assert_array_equal(actual, (samples * np.float32(.3)).astype(HALF_TYPE))
+    explicit = init_tensor(2, scale=-2, dtype=np.float32)
+    np.testing.assert_array_equal(explicit, samples * np.float32(-2))
+
+
+def test_initializer_constants_and_empty_skip_rng(monkeypatch):
+    def no_rng():
+        raise AssertionError('This allocation must not draw random samples')
+    monkeypatch.setattr(np.random, 'default_rng', no_rng)
+    for mode in ('normal', 'zeros', 'ones'):
+        np.testing.assert_array_equal(init_tensor((2, 3), mode=mode, scale=0), 0)
+        tensor = init_tensor((2, 3), mode=mode, empty=True, dtype=HALF_TYPE)
+        assert tensor.shape == (2, 3) and tensor.dtype == HALF_TYPE
+    np.testing.assert_array_equal(init_tensor(3, mode='ones', scale=-2), -2)
+    np.testing.assert_array_equal(init_tensor(3, mode='zeros'), 0)
+    with pytest.raises(ValueError, match='mode'):
+        init_tensor(3, mode='invalid')
+
+
+def test_empty_construction_keeps_runtime_buffers_initialized(monkeypatch):
+    from layers import RotaryEmbedding
+    real_empty = np.empty
+    def marked_empty(shape, dtype):
+        result = real_empty(shape, dtype=dtype)
+        result.fill(7)
+        return result
+    monkeypatch.setattr(np, 'empty', marked_empty)
+    np.testing.assert_array_equal(init_tensor(3, mode='zeros'), 0)
+    np.testing.assert_array_equal(init_tensor(3, mode='zeros', empty=True), 7)
+    with inference_mode(), empty_weights():
+        np.testing.assert_array_equal(init_tensor(3, mode='zeros'), 7)
+        np.testing.assert_array_equal(init_tensor(3, mode='zeros', empty=False), 0)
+        dense = Dense(3, 4)
+        norm = BatchNorm(4)
+        rope = RotaryEmbedding(8, 4, partial_rotary_factor=.5, proportional=True)
+        cache = Cache()
+        cache.allocate(1, 1, 4, 4, None, 1)
+    np.testing.assert_array_equal(dense.weights, 7)
+    np.testing.assert_array_equal(dense.bias, 7)
+    np.testing.assert_array_equal(norm.gamma, 7)
+    np.testing.assert_array_equal(norm.beta, 7)
+    np.testing.assert_array_equal(norm.running_mean, 0)
+    np.testing.assert_array_equal(norm.running_var, 0)
+    np.testing.assert_array_equal(cache.keys, 0)
+    np.testing.assert_array_equal(cache.values, 0)
+    np.testing.assert_array_equal(rope.cos[:, [2, 3, 6, 7]], 1)
+    np.testing.assert_array_equal(rope.sin[:, [2, 3, 6, 7]], 0)
 
 
 @pytest.mark.parametrize('dtype', [np.float32, np.float64])
@@ -177,9 +239,9 @@ def raw_checkpoint(tmp_path, values, dtype='BF16'):
 
 
 def test_bf16_checkpoint_chunks_preserve_bits_and_transpose(tmp_path):
-    values = np.array([[1., -0., 1.125], [.25, -3.5, 2.]], dtype=AMP_TYPE)
+    values = np.array([[1., -0., 1.125], [.25, -3.5, 2.]], dtype=HALF_TYPE)
     ck = raw_checkpoint(tmp_path, values)
-    chunks = list(ck.chunks('x', transpose=True, chunk_bytes=8, dtype=AMP_TYPE))
+    chunks = list(ck.chunks('x', transpose=True, chunk_bytes=8, dtype=HALF_TYPE))
     result = np.concatenate([b for _,b in chunks])
     assert all(b.flags.c_contiguous for _,b in chunks)
     np.testing.assert_array_equal(result.view(np.uint16), values.T.view(np.uint16))
@@ -189,22 +251,22 @@ def test_bf16_checkpoint_chunks_preserve_bits_and_transpose(tmp_path):
 
 @pytest.mark.parametrize('bits', [0x7f80,0xff80,0x7fc1])
 def test_nonfinite_bf16_rejected(tmp_path, bits):
-    values = np.array([[bits]], dtype=np.uint16).view(AMP_TYPE)
+    values = np.array([[bits]], dtype=np.uint16).view(HALF_TYPE)
     ck = raw_checkpoint(tmp_path, values)
     with pytest.raises(ValueError, match='non-finite'):
-        list(ck.chunks('x',dtype=AMP_TYPE))
+        list(ck.chunks('x',dtype=HALF_TYPE))
 
 
 def test_checkpoint_loads_masters_and_compute_storage(tmp_path):
     values = np.array([[1.0001,.1234567]],np.float32)
     ck = raw_checkpoint(tmp_path,values,'F32')
-    p = Parameter(np.zeros_like(values),False,dtype=AMP_TYPE)
+    p = Parameter(np.zeros_like(values, dtype=HALF_TYPE), False)
     model = SimpleNamespace(layers=[SimpleNamespace(parameters=[p], weights=p.data)])
     ck.specs = {'x':TensorSpec(values.shape,('layers',0,'weights'))}
     ck.prefix = ''; ck.aliases = []; ck.report = {}
     report = ck.load_into(model)
     np.testing.assert_array_equal(p.master, values)
-    np.testing.assert_array_equal(p.data, values.astype(AMP_TYPE))
+    np.testing.assert_array_equal(p.data, values.astype(HALF_TYPE))
     assert report['weight_and_scalar_bytes'] == 4
     assert not report['storage_estimated']
 
@@ -221,7 +283,7 @@ def test_bf16_cpu_mode_fails_clearly():
 def test_complete_checkpoint_roundtrip(checkpoint_factory, monkeypatch, source_dtype, destination_dtype):
     directory, values = checkpoint_factory(source_dtype)
     # Storage/loading can be tested with NumPy BF16 without simulating GPU execution.
-    monkeypatch.setattr(backend,'MODEL_DTYPE',AMP_TYPE if destination_dtype=='bfloat16' else np.dtype('float32'))
+    monkeypatch.setattr(backend,'MODEL_DTYPE',HALF_TYPE if destination_dtype=='bfloat16' else np.dtype('float32'))
     checkpoint=Checkpoint(directory,dtype=destination_dtype)
     estimate=checkpoint.report['weight_and_scalar_bytes']
     model,report=checkpoint.load_model(chunk_size=2)
@@ -238,7 +300,7 @@ def test_complete_checkpoint_roundtrip(checkpoint_factory, monkeypatch, source_d
 
 def test_alias_validation_uses_original_precision(checkpoint_factory, monkeypatch):
     directory,_=checkpoint_factory('F32',alias_delta=1e-6)
-    monkeypatch.setattr(backend,'MODEL_DTYPE',AMP_TYPE)
+    monkeypatch.setattr(backend,'MODEL_DTYPE',HALF_TYPE)
     checkpoint=Checkpoint(directory,dtype='bfloat16')
     with pytest.raises(ValueError,match='differs'):
         checkpoint.load_model()
@@ -259,7 +321,7 @@ def test_activation_scalars_preserve_float_type(name):
     assert np.isfinite(y).all() and np.isfinite(dx).all()
 
 
-@pytest.mark.parametrize('dtype', [np.dtype(backend.FLOAT_TYPE), AMP_TYPE])
+@pytest.mark.parametrize('dtype', [np.dtype(backend.FLOAT_TYPE), HALF_TYPE])
 def test_pooling_scalar_preserves_input_dtype(dtype):
     from layers import AveragePool
     layer = AveragePool(2, 3)

@@ -91,7 +91,7 @@ class Network:
 
     def _forward(self, input, logits=False):
         input = xp.asarray(input)
-        if input.dtype.kind == 'f' or input.dtype == backend.AMP_TYPE:
+        if input.dtype.kind == 'f' or input.dtype == backend.HALF_TYPE:
             input = input.astype(backend.MODEL_DTYPE, copy=False)
         for layer in (self.layers[:-1] if logits else self.layers):
             input = layer.forward(input)

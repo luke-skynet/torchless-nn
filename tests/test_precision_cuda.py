@@ -8,10 +8,10 @@ import pytest
 import backend
 
 pytestmark = pytest.mark.skipif(
-    backend.xp is np or backend.MODEL_DTYPE != backend.AMP_TYPE,
+    backend.xp is np or backend.MODEL_DTYPE != backend.HALF_TYPE,
     reason='Requires patched CuPy, CUDA SM80+, and XP_PRECISION=bfloat16')
 
-from backend import xp, FLOAT_TYPE, AMP_TYPE, inference_mode, empty_weights
+from backend import xp, FLOAT_TYPE, HALF_TYPE, inference_mode, empty_weights, init_tensor
 import kernel_ops as ops
 from layers import (RMSNorm, LayerNorm, BatchNorm, RotaryEmbedding, Dense,
                     Convolution, MultiHeadAttention, Softcap, Dropout)
@@ -27,7 +27,22 @@ def host(x):
 
 
 def random(shape, seed=1):
-    return xp.asarray(np.random.default_rng(seed).normal(size=shape).astype(np.float32), dtype=AMP_TYPE)
+    return xp.asarray(np.random.default_rng(seed).normal(size=shape).astype(np.float32), dtype=HALF_TYPE)
+
+
+def test_initializer_and_registration_keep_bf16_compute_storage():
+    from utils import Layer
+    layer = Layer()
+    for mode in ('normal', 'zeros', 'ones'):
+        value = init_tensor((3, 4), mode=mode, scale=.3)
+        assert value.dtype == HALF_TYPE
+        data, grad = layer.register(value)
+        assert data is value
+        parameter = layer.parameters[-1]
+        assert grad.dtype == parameter.master.dtype == FLOAT_TYPE
+        np.testing.assert_array_equal(host(parameter.master), host(value))
+    norm = RMSNorm(4)
+    assert norm.gamma.dtype == FLOAT_TYPE
 
 
 def test_norm_kernels_against_fp32_reference():
@@ -38,17 +53,17 @@ def test_norm_kernels_against_fp32_reference():
         ref.gamma[...] = low.gamma
         expected = ref.forward(x.astype(FLOAT_TYPE))
         y = low.forward(x)
-        assert y.dtype == AMP_TYPE
+        assert y.dtype == HALF_TYPE
         np.testing.assert_allclose(host(y),host(expected),atol=.012,rtol=.015)
         dx, expected_dx = low.backward(g), ref.backward(g.astype(FLOAT_TYPE))
-        assert dx.dtype == AMP_TYPE
+        assert dx.dtype == HALF_TYPE
         np.testing.assert_allclose(host(dx),host(expected_dx),atol=.015,rtol=.025)
         for p,q in zip(low.parameters,ref.parameters):
             assert p.grad.dtype == FLOAT_TYPE
             np.testing.assert_allclose(host(p.grad),host(q.grad),atol=2e-4,rtol=2e-4)
     unscaled = RMSNorm(16,with_scale=False)
     y = unscaled.forward(random((2,3,16)))
-    assert unscaled.backward(y).dtype == AMP_TYPE
+    assert unscaled.backward(y).dtype == HALF_TYPE
 
 
 @pytest.mark.parametrize('width,factor,proportional', [(16,1,False),(16,.5,False),(16,.25,True)])
@@ -61,7 +76,7 @@ def test_rope_strides_and_backward(width,factor,proportional):
     np.testing.assert_allclose(host(y),host(expected),atol=.012,rtol=.015)
     restored = rope.backward(y,3)
     np.testing.assert_allclose(host(restored),host(x),atol=.025,rtol=.025)
-    assert y.dtype == restored.dtype == AMP_TYPE
+    assert y.dtype == restored.dtype == HALF_TYPE
 
 
 @pytest.mark.parametrize('cls', [ReLU,GeLU,GeLUTanh,SiLU,Softcap])
@@ -70,7 +85,7 @@ def test_activation_kernels(cls):
     x = random((4,128)); g = random(x.shape,3)
     np.testing.assert_allclose(host(low.forward(x)),host(ref.forward(x.astype(FLOAT_TYPE))),atol=.012,rtol=.015)
     actual = low.backward(g)
-    assert actual.dtype == AMP_TYPE
+    assert actual.dtype == HALF_TYPE
     np.testing.assert_allclose(host(actual),host(ref.backward(g.astype(FLOAT_TYPE))),atol=.015,rtol=.025)
 
 
@@ -78,7 +93,7 @@ def test_activation_kernels(cls):
 def test_softmax_fused_mask_dropout_and_backward(width):
     x = random((2,3,2,3,width))
     mask = xp.asarray(np.random.default_rng(3).random(x.shape) > .25)
-    y,p = ops.softmax(x,AMP_TYPE,scale=.5,mask=mask,dropout_scale=4/3,save=True,
+    y,p = ops.softmax(x,HALF_TYPE,scale=.5,mask=mask,dropout_scale=4/3,save=True,
                       causal=True,qstart=width-2,kstart=0,window=7)
     xf=host(x)*.5
     q=(width-2+np.arange(3))[:,None]
@@ -89,7 +104,7 @@ def test_softmax_fused_mask_dropout_and_backward(width):
     np.testing.assert_allclose(host(p),expected,rtol=3e-5,atol=3e-6)
     np.testing.assert_allclose(host(y),expected*xp.asnumpy(mask)*(4/3),rtol=.008,atol=.004)
     g=random(x.shape,6)
-    dx=ops.softmax_backward(g,p,AMP_TYPE,mask=mask,dropout_scale=4/3,scale=.5)
+    dx=ops.softmax_backward(g,p,HALF_TYPE,mask=mask,dropout_scale=4/3,scale=.5)
     gf=host(g)*xp.asnumpy(mask)*(4/3)
     expected_dx=expected*(gf-(gf*expected).sum(-1,keepdims=True))*.5
     np.testing.assert_allclose(host(dx),expected_dx,rtol=.02,atol=.003)
@@ -103,7 +118,7 @@ def test_softmax_layer_both_backward_modes():
     for fused in [False,True]:
         layer=SoftMax(temperature=.7,fused_loss=fused)
         y=layer.forward(x)
-        assert y.dtype==(FLOAT_TYPE if fused else AMP_TYPE)
+        assert y.dtype==(FLOAT_TYPE if fused else HALF_TYPE)
         dx=layer.backward(g)
         p=host(x)/.7; p=np.exp(p-p.max(-1,keepdims=True)); p/=p.sum(-1,keepdims=True)
         expected=host(g)/.7 if fused else p*(host(g)-(host(g)*p).sum(-1,keepdims=True))/.7
@@ -123,7 +138,7 @@ def test_embedding_scatter_repeated_ids_and_sinusoidal():
     angles=positions/10000**(2*(dims//2)/8)
     expected=np.where(dims%2==0,np.sin(angles),np.cos(angles))
     np.testing.assert_allclose(host(layer.positional_encoding),expected,atol=.004)
-    assert y.dtype==AMP_TYPE
+    assert y.dtype==HALF_TYPE
 
 
 def test_bf16_adam_master_updates_and_state_validation():
@@ -135,7 +150,7 @@ def test_bf16_adam_master_updates_and_state_validation():
     opt=Adam(); opt.step([entry,entry],.001,.01,1,2)
     expected=initial-.001*(.125/(.125+1e-7)+.01*initial)
     np.testing.assert_allclose(host(p.master),expected,atol=1e-7,rtol=1e-6)
-    np.testing.assert_array_equal(host(p.data),host(p.master.astype(AMP_TYPE)))
+    np.testing.assert_array_equal(host(p.data),host(p.master.astype(HALF_TYPE)))
     assert not bool(xp.any(p.grad))
     assert len(opt.entries)==1
     # The same BF16 storage cannot serve two different masters.
@@ -150,16 +165,16 @@ def test_chunked_attention_dtype_gradients_and_cache(shared):
                              sliding_window=4,rope=RotaryEmbedding(4,12),bias=True)
     x=random((2,6,16)); g=random(x.shape,4)
     y=layer.forward(x)
-    assert all(a.dtype==AMP_TYPE for a in (y,layer.query,layer.key,layer.value))
+    assert all(a.dtype==HALF_TYPE for a in (y,layer.query,layer.key,layer.value))
     dx=layer.backward(g)
-    assert dx.dtype==AMP_TYPE
+    assert dx.dtype==HALF_TYPE
     assert all(p.grad.dtype==FLOAT_TYPE and bool(xp.isfinite(p.grad).all()) for p in layer.parameters)
     layer.set_eval(True)
     full=layer.forward(x)
     layer.start_cache(2,12,2)
     try:
         chunks=[layer.forward(x[:,i:i+2]) for i in range(0,6,2)]
-        assert layer.cache.keys.dtype==layer.cache.values.dtype==AMP_TYPE
+        assert layer.cache.keys.dtype==layer.cache.values.dtype==HALF_TYPE
         np.testing.assert_allclose(host(xp.concatenate(chunks,axis=1)),host(full),atol=.08,rtol=.08)
     finally:
         layer.stop_cache()
@@ -168,13 +183,13 @@ def test_chunked_attention_dtype_gradients_and_cache(shared):
 def test_convolution_and_vit_dtype_paths():
     conv=Convolution((2,4,4),3,(3,3),padding=(1,1))
     x=random((2,2,4,4)); y=conv.forward(x)
-    assert y.dtype==AMP_TYPE
-    assert conv.backward(random(y.shape,4)).dtype==AMP_TYPE
+    assert y.dtype==HALF_TYPE
+    assert conv.backward(random(y.shape,4)).dtype==HALF_TYPE
     projector=VitProjector((2,4,4),(2,2),8)
     head=VitMLPHead(8,3)
     tokens=projector.forward(x); y=head.forward(tokens)
-    assert tokens.dtype==y.dtype==AMP_TYPE
-    assert projector.backward(head.backward(random(y.shape,5))).dtype==AMP_TYPE
+    assert tokens.dtype==y.dtype==HALF_TYPE
+    assert projector.backward(head.backward(random(y.shape,5))).dtype==HALF_TYPE
 
 
 def test_tiny_gemma_training_and_inference_storage():
@@ -219,7 +234,7 @@ def test_bf16_checkpoint_gpu_roundtrip(checkpoint_factory):
     for name,spec in checkpoint.specs.items():
         actual=target_array(model,spec.target)
         source=values[name].T if spec.transpose else values[name]
-        if actual.dtype==AMP_TYPE:
+        if actual.dtype==HALF_TYPE:
             np.testing.assert_array_equal(xp.asnumpy(actual).view(np.uint16),source.view(np.uint16))
         else:
             np.testing.assert_array_equal(host(actual),source.astype(np.float32))
@@ -233,11 +248,11 @@ def test_bf16_pooling_and_float_scalar_boundaries():
     x = random((2,3,4,6))
     y = layer.forward(x)
     dx = layer.backward(xp.ones_like(y))
-    assert y.dtype == dx.dtype == AMP_TYPE
-    np.testing.assert_array_equal(host(dx), np.full(x.shape, AMP_TYPE.type(1/6), dtype=FLOAT_TYPE))
+    assert y.dtype == dx.dtype == HALF_TYPE
+    np.testing.assert_array_equal(host(dx), np.full(x.shape, HALF_TYPE.type(1/6), dtype=FLOAT_TYPE))
     dropout = Dropout(.3)
     y = dropout.forward(x)
-    assert y.dtype == dropout.backward(xp.ones_like(y)).dtype == AMP_TYPE
+    assert y.dtype == dropout.backward(xp.ones_like(y)).dtype == HALF_TYPE
     for op in [Softcap(np.float64(3.7)), SoftMax(np.float64(.7), fused_loss=False)]:
         y = op.forward(x)
-        assert y.dtype == op.backward(xp.ones_like(y)).dtype == AMP_TYPE
+        assert y.dtype == op.backward(xp.ones_like(y)).dtype == HALF_TYPE

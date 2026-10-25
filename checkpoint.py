@@ -374,7 +374,7 @@ class Checkpoint:
         """Construct and load from this already-validated checkpoint manifest."""
         from gemma import gemma_gpt
         from backend import inference_mode, empty_weights, MODEL_DTYPE
-        if MODEL_DTYPE.name != self.dtype:
+        if np.dtype(MODEL_DTYPE).name != self.dtype:
             raise ValueError('Select XP_PRECISION before importing model modules')
 
         with inference_mode(), empty_weights():

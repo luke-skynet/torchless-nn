@@ -6,6 +6,9 @@ import os
 import numpy as np
 import ml_dtypes
 
+
+# Array backend selection and CUDA setup.
+
 runtime = os.environ.get('XP_RUNTIME', 'CUDA')
 
 assert runtime == "CUDA" or runtime == "CPU"
@@ -22,36 +25,37 @@ if runtime == "CUDA":
     cublas.setMathMode(cublas_handle, cublas.CUBLAS_TENSOR_OP_MATH)
 
     xp = cupy
-
 else:
     xp = np
 
-FLOAT_TYPE = xp.float32  # FP32 computation, training state, RNG, and positions.
-AMP_TYPE = np.dtype(ml_dtypes.bfloat16)  # Low-precision weight/activation storage.
+
+# Precision types and backend compatibility.
+
 precision = os.environ.get('XP_PRECISION', 'float32')
+
+FLOAT_TYPE = xp.float32         # FP32 computation, training state, RNG, and positions.
+HALF_TYPE  = ml_dtypes.bfloat16 # Low-precision weight/activation storage.
+
+MODEL_DTYPE = HALF_TYPE if precision == 'bfloat16' else FLOAT_TYPE
+
 if precision not in ('float32', 'bfloat16'):
     raise ValueError('XP_PRECISION must be float32 or bfloat16')
+
 if precision == 'bfloat16':
     if xp is np:
         raise ValueError('BF16 execution requires the patched CuPy CUDA backend')
     if int(xp.cuda.Device().compute_capability) < 80:
         raise ValueError('BF16 execution requires CUDA compute capability >= 8.0')
-    # Fail at construction rather than silently executing an FP32 model.
+
     try:
-        xp.empty(0, dtype=AMP_TYPE)
+        xp.empty(0, dtype=HALF_TYPE)
     except (TypeError, ValueError) as error:
         raise RuntimeError('Install the BF16-enabled CuPy build') from error
-MODEL_DTYPE = AMP_TYPE if precision == 'bfloat16' else np.dtype(FLOAT_TYPE)
 
-
-def to_numpy(array):
-    """Return a host array from either backend."""
-    return np.asarray(array) if xp is np else xp.asnumpy(array)
-
-
-# inference mode: build a model with no training state at all
+# Model construction contexts: training state and checkpoint allocation.
 
 INFERENCE_MODE = False
+EMPTY_WEIGHTS = False
 
 
 class inference_mode:
@@ -92,21 +96,9 @@ class inference_mode:
         return False
 
 
-# tensor initialization with float type
-
-def init_random_tensor(size):
-    rng = xp.random.default_rng()
-    return rng.standard_normal(size, dtype = FLOAT_TYPE)
-
-def init_zeros_tensor(size, dtype=None):
-    return xp.zeros(size, dtype=MODEL_DTYPE if dtype is None else dtype)
-
-
-# Checkpoint construction allocates weight storage without random initialization.
-
-EMPTY_WEIGHTS = False
-
 class empty_weights:
+    """Allocate checkpoint destinations without initializing their values."""
+
     def __enter__(self):
         global EMPTY_WEIGHTS
         if not INFERENCE_MODE:
@@ -120,7 +112,38 @@ class empty_weights:
         EMPTY_WEIGHTS = self.previous
 
 
-def init_weight_tensor(size, scale = 1.0):
-    if EMPTY_WEIGHTS:
-        return xp.empty(size, dtype=MODEL_DTYPE)
-    return init_random_tensor(size) / FLOAT_TYPE(scale)
+# Tensor helpers: initialization and host conversion.
+
+def init_tensor(shape, *, mode="normal", scale=1.0, dtype=None, empty=None):
+    """Initialize compute storage; empty=True skips filling checkpoint destinations.
+
+    Omitted empty follows empty_weights(); explicit True/False overrides it.
+    Normal samples are generated and scaled in FP32 before conversion to dtype.
+    """
+    dtype = MODEL_DTYPE if dtype is None else dtype
+    
+    if mode not in ("normal", "zeros", "ones"):
+        raise ValueError("mode must be 'normal', 'zeros', or 'ones'")
+    
+    if empty is None:
+        empty = EMPTY_WEIGHTS
+        
+    if empty:
+        return xp.empty(shape, dtype=dtype)
+    
+    if mode == "zeros" or scale == 0:
+        return xp.zeros(shape, dtype=dtype)
+    
+    if mode == "ones":
+        return xp.full(shape, scale, dtype=dtype)
+    
+    else:
+        values = xp.random.default_rng().standard_normal(shape, dtype=FLOAT_TYPE)
+        values *= FLOAT_TYPE(scale)
+        
+        return values.astype(dtype, copy=False)
+
+
+def to_numpy(array):
+    """Return a host array from either backend."""
+    return np.asarray(array) if xp is np else xp.asnumpy(array)

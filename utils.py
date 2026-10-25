@@ -1,5 +1,5 @@
 import backend
-from backend import xp, init_zeros_tensor
+from backend import xp, init_tensor
 import numpy as np
 
 
@@ -45,8 +45,8 @@ class Cache:
         self.capacity = max_length if window is None else min(max_length, window + step)
 
         shape = (batch_size, num_kv_heads, 1, self.capacity, head_dim)
-        self.keys   = init_zeros_tensor(shape)
-        self.values = init_zeros_tensor(shape)
+        self.keys   = init_tensor(shape, mode="zeros", empty=False)
+        self.values = init_tensor(shape, mode="zeros", empty=False)
 
     def append(self, key, value):
 
@@ -86,14 +86,12 @@ class Cache:
 class Parameter:
     """Compute storage and optional master/optimizer state, shared by identity."""
 
-    def __init__(self, value, inference_only, dtype=None):
-        dtype = np.dtype(backend.MODEL_DTYPE if dtype is None else dtype)
-        self.data = value.astype(dtype, copy=False)
+    def __init__(self, value, inference_only):
+        self.data = value
         self.master = self.grad = self.moment = self.variance = None
         if not inference_only:
-            state_dtype = np.dtype(backend.FLOAT_TYPE) if dtype == backend.AMP_TYPE else dtype
-            self.master = (self.data if dtype != backend.AMP_TYPE else
-                           value.astype(state_dtype, copy=False))
+            self.master = (value.astype(backend.FLOAT_TYPE)
+                           if value.dtype == backend.HALF_TYPE else value)
             self.grad = xp.zeros_like(self.master)
             self.moment = xp.zeros_like(self.master)
             self.variance = xp.zeros_like(self.master)
@@ -121,13 +119,9 @@ class Layer:
         # BatchNorm's running statistics do
         self.cache = None
 
-    def register(self, value, dtype=None):
-        """Return compute storage and its accumulated gradient.
-
-        Initializers supply FP32 values so BF16 training retains their original
-        precision in the master. Inference keeps only the compute array.
-        """
-        p = Parameter(value, self.inference_only, dtype)
+    def register(self, value):
+        """Preserve compute storage and attach optional master/optimizer state."""
+        p = Parameter(value, self.inference_only)
         self.parameters.append(p)
         return p.data, p.grad
 
